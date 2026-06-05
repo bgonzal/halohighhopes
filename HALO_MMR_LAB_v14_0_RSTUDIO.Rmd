@@ -1,0 +1,229 @@
+---
+title: "HALO MMR LAB — Validación y modelos en R"
+subtitle: "iAndy SZ · Ranked Arena · análisis reproducible"
+author: "HALO MMR LAB"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: true
+    df_print: kable
+    theme: darkly
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE,
+                      fig.width = 8, fig.height = 4.6)
+```
+
+# Cómo usar este documento
+
+1. Coloca este `.Rmd` en la misma carpeta que el CSV
+   `iAndy_SZ_ranked_arena_model_ready_v14_0_mechanics_math.csv`.
+2. En RStudio, pulsa **Knit** (o ejecuta los chunks uno a uno con Ctrl+Enter).
+3. Si falta algún paquete, R lo instalará en el primer chunk.
+
+> Clasificación de rigor usada en todo el documento:
+> **Observada** (sale directa del CSV) · **Señal indirecta** (aproximación) ·
+> **Inferencia** (modelo candidato). La regresión lineal es un **baseline interpretable**,
+> no la verdad final: Halo no es lineal.
+
+```{r packages}
+need <- c("readr","dplyr","tidyr","tibble","ggplot2","knitr","rpart")
+opt  <- c("rpart.plot","corrr")
+for (p in need) if (!requireNamespace(p, quietly = TRUE)) install.packages(p, repos = "https://cloud.r-project.org")
+invisible(lapply(need, library, character.only = TRUE))
+```
+
+# Carga de datos
+
+```{r load}
+csv_path <- "iAndy_SZ_ranked_arena_model_ready_v14_0_mechanics_math.csv"
+raw <- readr::read_csv(csv_path, show_col_types = FALSE)
+
+num <- function(x) suppressWarnings(as.numeric(gsub("[+,]", "", as.character(x))))
+
+df <- raw %>%
+  mutate(across(c(damage, damage_per_min, shots_fired, shots_hit, kills, deaths,
+                  assists, accuracy_pct, csr_delta, damage_taken,
+                  damage_exit_score, closing_index, aggression_tax_score,
+                  damage_dilution_score, damage_conversion_score,
+                  headshot_kill_rate, perfect_kill_rate, lobby_pressure_score),
+                num)) %>%
+  filter(!is.na(csr_post), outcome %in% c("Win","Loss")) %>%
+  mutate(
+    duration_min     = ifelse(damage_per_min > 0, damage / damage_per_min, NA),
+    shots_per_min    = shots_fired / duration_min,
+    deaths_per_min   = deaths / duration_min,
+    damage_per_hit   = damage / shots_hit,
+    damage_per_death = damage / deaths,
+    trade_ratio      = damage / damage_taken,
+    win              = as.integer(outcome == "Win"),
+    outcome          = factor(outcome, levels = c("Loss","Win"))
+  )
+
+cat("Partidas:", nrow(df), "| Win:", sum(df$win), "| Loss:", sum(df$win==0), "\n")
+```
+
+# Validación humana: tabla Win vs Loss
+
+*Observada.* Promedios de cada métrica separando victorias de derrotas.
+
+```{r winloss}
+vars <- c("damage","damage_per_min","shots_per_min","accuracy_pct","damage_per_hit",
+          "damage_per_death","deaths_per_min","deaths","trade_ratio",
+          "closing_index","damage_exit_score","aggression_tax_score")
+
+df %>%
+  group_by(outcome) %>%
+  summarise(across(all_of(vars), ~round(mean(.x, na.rm = TRUE), 2)), .groups = "drop") %>%
+  tidyr::pivot_longer(-outcome) %>%
+  tidyr::pivot_wider(names_from = outcome, values_from = value) %>%
+  mutate(gap = round(Win - Loss, 2)) %>%
+  knitr::kable(caption = "Promedio por resultado (gap = Win - Loss)")
+```
+
+# ¿El daño/min se parece al daño total del juego?
+
+*Observada.* El juego reporta el **daño total**, que depende de cuánto dure la partida.
+`damage_per_min` normaliza por duración.
+
+```{r dpm-vs-total}
+c_total_dpm <- cor(df$damage, df$damage_per_min, use = "complete.obs")
+c_total_dur <- cor(df$damage, df$duration_min,  use = "complete.obs")
+c_dpm_dur   <- cor(df$damage_per_min, df$duration_min, use = "complete.obs")
+
+tibble::tibble(
+  comparacion = c("damage_total ~ damage_per_min",
+                  "damage_total ~ duración",
+                  "damage_per_min ~ duración",
+                  "duración (CV %)"),
+  valor = c(round(c_total_dpm, 3), round(c_total_dur, 3), round(c_dpm_dur, 3),
+            round(sd(df$duration_min, na.rm=TRUE)/mean(df$duration_min, na.rm=TRUE)*100, 0))
+) %>% knitr::kable(caption = "El daño total está inflado por la duración; el daño/min no.")
+```
+
+**Lectura:** `damage_total` y `damage_per_min` comparten poco (r ≈ 0.5, R² ≈ 0.28).
+El daño total correlaciona ~0.88 con la duración: gran parte de "hice mucho daño" es que la
+partida duró más. `damage_per_min` es la medida más justa para comparar partidas.
+
+# Baseline lineal: Daño -> Kills
+
+*Baseline simple · observada.*
+
+```{r lm-kills}
+m <- lm(kills ~ damage, data = df)
+s <- summary(m)
+cat(sprintf("kills = %.2f + %.5f * damage   |   R^2 = %.3f\n",
+            coef(m)[1], coef(m)[2], s$r.squared))
+
+# "kills bajo lo esperado" = residuo < -1 desvío estándar residual
+df$resid_kills <- resid(m)
+sig <- sd(df$resid_kills, na.rm = TRUE)
+cat("Partidas con kills bajo lo esperado (residuo < -1 sd):",
+    sum(df$resid_kills < -sig, na.rm = TRUE), "\n")
+```
+
+```{r lm-plot, echo=FALSE}
+ggplot(df, aes(damage, kills, color = outcome)) +
+  geom_point(alpha = .7) +
+  geom_smooth(method = "lm", se = TRUE, color = "#33d1ff") +
+  labs(title = "Daño -> Kills (baseline lineal)", x = "Daño", y = "Kills") +
+  theme_minimal()
+```
+
+# ¿Qué predice qué? (R^2)
+
+*Observada.* R^2 = porcentaje de la variación explicada (0 = nada, 1 = todo).
+
+```{r r2-table}
+r2 <- function(x, y) {
+  ok <- complete.cases(x, y); if (sum(ok) < 5) return(NA)
+  summary(lm(y[ok] ~ x[ok]))$r.squared
+}
+tibble::tibble(
+  relacion = c("Daño -> Kills","Daño -> Muertes","Daño -> ΔCSR",
+               "Salida del daño -> ΔCSR","Cierre -> ΔCSR"),
+  R2 = round(c(r2(df$damage, df$kills), r2(df$damage, df$deaths),
+               r2(df$damage, df$csr_delta), r2(df$damage_exit_score, df$csr_delta),
+               r2(df$closing_index, df$csr_delta)), 3)
+) %>% knitr::kable(caption = "El daño bruto NO predice el CSR (R^2 ~ 0).")
+```
+
+# Correlaciones con ΔCSR
+
+*Observada.*
+
+```{r cor-csr}
+cands <- c("damage","damage_per_min","damage_per_death","deaths_per_min",
+           "accuracy_pct","closing_index","damage_exit_score",
+           "aggression_tax_score","damage_dilution_score","trade_ratio")
+sapply(cands, function(c) round(cor(df[[c]], df$csr_delta, use = "complete.obs"), 3)) %>%
+  sort(decreasing = TRUE) %>%
+  as.data.frame() %>% setNames("r_con_CSR") %>%
+  knitr::kable(caption = "Correlación de Pearson con ΔCSR")
+```
+
+# Modelo no lineal: árbol de decisión
+
+*Modelo no lineal · observada.* Halo no es lineal: hay umbrales e interacciones.
+
+```{r tree}
+tree <- rpart(outcome ~ damage + damage_per_min + accuracy_pct + closing_index +
+                damage_exit_score + aggression_tax_score + damage_dilution_score +
+                deaths + deaths_per_min + trade_ratio + lobby_pressure_score,
+              data = df, method = "class",
+              control = rpart.control(maxdepth = 3, cp = 0.01))
+acc <- mean(predict(tree, type = "class") == df$outcome)
+cat("Accuracy del árbol:", round(acc, 3),
+    "| baseline (mayoría):", round(max(mean(df$win), 1-mean(df$win)), 3), "\n")
+print(tree)
+```
+
+```{r tree-plot, echo=FALSE}
+if (requireNamespace("rpart.plot", quietly = TRUE)) {
+  rpart.plot::rpart.plot(tree, type = 2, extra = 104, box.palette = "RdYlGn",
+                         main = "Win/Loss: el daño que SALE manda (umbrales)")
+} else {
+  plot(tree); text(tree, cex = .8)
+}
+```
+
+# Interacción daño x muertes
+
+*Modelo no lineal · observada.* Mismo daño, resultado opuesto según las muertes.
+
+```{r interaction}
+df %>%
+  mutate(dmg_alto = damage > median(damage, na.rm=TRUE),
+         deaths_alto = deaths > median(deaths, na.rm=TRUE)) %>%
+  group_by(dmg_alto, deaths_alto) %>%
+  summarise(n = n(), WR = round(mean(win)*100), .groups = "drop") %>%
+  knitr::kable(caption = "Win rate por cuadrante daño x muertes")
+```
+
+# Integridad de partidas
+
+*Observada.* No todas las partidas cuentan igual.
+
+```{r integrity}
+zero <- sum(abs(raw$csr_delta %>% num) < 0.5, na.rm = TRUE)
+ties <- sum(raw$outcome == "Tie", na.rm = TRUE)
+neg_max <- min(num(raw$csr_delta), na.rm = TRUE)
+cat("Partidas con ΔCSR ~ 0 (neutras, ni suma ni resta):", zero, "\n")
+cat("Empates (Tie):", ties, "\n")
+cat("ΔCSR más negativo del dataset:", round(neg_max, 1),
+    "-> las desconexiones (-15) NO están en este export.\n")
+```
+
+# Notas de modelado
+
+- **Baseline simple:** `lm()` (Daño->Kills), correlaciones, R^2. Interpretables, no finales.
+- **Modelo no lineal:** `rpart` (árbol), interacción daño x muertes, segmentación.
+- **Señal indirecta:** `preventable_death_score`, economía del daño.
+- **Inferencia:** `bandit_center_score`, MVP candidate.
+- **Para profundizar fuera de este script:** `randomForest`, `xgboost`, `iml`/`DALEX` para
+  importancia por permutación y SHAP, `pROC` para curvas ROC y comparación de umbrales.
+  La prioridad no es complejidad: es hallar qué explica mejor la jugada.
+```

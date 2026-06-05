@@ -1,0 +1,408 @@
+---
+title: "HALO MMR LAB v14.0 — Todas las visualizaciones en R"
+subtitle: "Réplica editable de cada gráfico del dashboard (ggplot2 + plotly)"
+author: "iAndy SZ"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: true
+    theme: darkly
+    code_folding: show
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE,
+                      fig.width = 9, fig.height = 5, dpi = 110)
+```
+
+> Cada chunk recrea **un gráfico del dashboard**. Modifícalo libremente: cambia `geom_*`, colores,
+> escalas, o conviértelo en interactivo envolviéndolo con `plotly::ggplotly(p)`.
+> Pon este `.Rmd` junto al CSV `iAndy_SZ_ranked_arena_model_ready_v14_0_mechanics_math.csv` y dale **Knit**.
+
+# Preparación
+
+```{r packages}
+need <- c("readr","dplyr","tidyr","tibble","stringr","ggplot2","scales","zoo","knitr","plotly")
+for (p in need) if (!requireNamespace(p, quietly = TRUE)) install.packages(p, repos="https://cloud.r-project.org")
+invisible(lapply(need, library, character.only = TRUE))
+```
+
+```{r theme}
+# Paleta y tema "Halo oscuro" (cámbialos una vez y afecta a todos los gráficos)
+cy <- "#33d1ff"; gr <- "#7cff6b"; am <- "#ffc857"; rd <- "#ff5d73"; mut <- "#9fb6c4"
+theme_halo <- function() {
+  theme_minimal(base_size = 12) +
+    theme(plot.background = element_rect(fill="#0b1c2e", color=NA),
+          panel.background = element_rect(fill="#0b1c2e", color=NA),
+          panel.grid = element_line(color="#1d3245"),
+          text = element_text(color="#eaf7ff"),
+          axis.text = element_text(color=mut),
+          plot.title = element_text(color="#eaf7ff", face="bold"),
+          legend.background = element_rect(fill="#0b1c2e", color=NA),
+          legend.key = element_rect(fill="#0b1c2e", color=NA))
+}
+wr_col <- function(wr) ifelse(wr>=53, gr, ifelse(wr>=47, am, rd))
+```
+
+```{r load}
+num <- function(x) suppressWarnings(as.numeric(gsub("[+,]","",as.character(x))))
+raw <- readr::read_csv("iAndy_SZ_ranked_arena_model_ready_v14_0_mechanics_math.csv",
+                       show_col_types = FALSE)
+
+df <- raw %>%
+  mutate(dt = suppressWarnings(as.POSIXct(match_date, tz="UTC"))) %>%
+  arrange(dt) %>%
+  mutate(idx = row_number(),
+         win = as.integer(tolower(outcome)=="win")) %>%
+  mutate(across(any_of(c("csr_delta","csr_post","damage","damage_per_min","damage_per_death",
+    "damage_per_kill","kills_per_1000_damage","accuracy_pct","accuracy_rolling_10",
+    "accuracy_rolling_25","accuracy_volatility_10","closing_index","last_shot_instability_score",
+    "damage_conversion_score","damage_exit_score","damage_dilution_score","aggression_quality_score",
+    "aggression_tax_score","presence_score","personal_score_share","headshot_kill_rate",
+    "perfect_kill_rate","lobby_pressure_score","tilt_risk_score","kills","deaths","assists",
+    "shots_fired","shots_hit","damage_taken","duration_min","shots_per_min","deaths_per_min",
+    "damage_per_hit_observed","damage_trade_ratio","preventable_death_score","bandit_center_score",
+    "role_slayer_score","role_support_score","role_objective_score","role_survival_score",
+    "role_pressure_score")), num))
+
+last100 <- df %>% slice_tail(n = 100)
+wl <- df %>% filter(outcome %in% c("Win","Loss"))
+roll10 <- function(x) zoo::rollmean(x, 10, fill = NA, align = "right")
+cat("Partidas:", nrow(df), "| Win:", sum(df$win), "| Loss:", sum(df$win==0), "\n")
+```
+
+---
+
+# Dashboard
+
+## CSR a lo largo del tiempo (línea + media móvil)
+```{r dash-csr}
+ggplot(df, aes(idx, csr_post)) +
+  geom_line(color = cy, linewidth = .6, alpha = .6) +
+  geom_line(aes(y = roll10(csr_post)), color = gr, linewidth = 1.2, na.rm = TRUE) +
+  geom_hline(yintercept = 1500, linetype = "dotted", color = mut) +
+  labs(title = "CSR visible (línea fina) + tendencia rolling-10 (verde)", x = "Partida", y = "CSR") +
+  theme_halo()
+```
+
+## CSR waterfall (ΔCSR acumulado)
+```{r dash-waterfall}
+df2 <- df %>% mutate(acum = cumsum(replace_na(csr_delta, 0)))
+ggplot(df2, aes(idx, csr_delta, fill = csr_delta >= 0)) +
+  geom_col() +
+  geom_line(aes(y = acum/ max(abs(acum),1) * max(abs(csr_delta),na.rm=TRUE)), color = cy, linewidth = 1) +
+  scale_fill_manual(values = c("TRUE"=gr,"FALSE"=rd), guide = "none") +
+  labs(title = "Ganancia/pérdida de CSR por partida (barras) + acumulado (línea)",
+       x = "Partida", y = "ΔCSR") +
+  theme_halo()
+```
+
+## Win rate por mapa
+```{r dash-maps}
+last100 %>% filter(outcome %in% c("Win","Loss")) %>%
+  group_by(map_clean) %>% summarise(n = n(), wr = mean(win)*100, .groups="drop") %>%
+  filter(n >= 3) %>% arrange(wr) %>%
+  mutate(map_clean = factor(map_clean, levels = map_clean)) %>%
+  ggplot(aes(wr, map_clean, fill = wr)) +
+  geom_col() +
+  geom_text(aes(label = paste0(round(wr),"% (n=",n,")")), hjust = -.05, color="#eaf7ff", size=3) +
+  scale_fill_gradient2(low=rd, mid=am, high=gr, midpoint=50, guide="none") +
+  xlim(0, 110) +
+  labs(title = "Win rate por mapa (últimas 100)", x = "WR %", y = NULL) +
+  theme_halo()
+```
+
+---
+
+# ADN competitivo
+
+## Radar de roles (plotly scatterpolar)
+```{r adn-radar}
+roles <- last100 %>% summarise(
+  Slayer = mean(role_slayer_score, na.rm=TRUE), Support = mean(role_support_score, na.rm=TRUE),
+  Objective = mean(role_objective_score, na.rm=TRUE), Survival = mean(role_survival_score, na.rm=TRUE),
+  Pressure = mean(role_pressure_score, na.rm=TRUE)) %>% unlist()
+plotly::plot_ly(type='scatterpolar', mode='lines',
+  r = c(roles, roles[1]), theta = c(names(roles), names(roles)[1]),
+  fill='toself', line=list(color=cy)) %>%
+  plotly::layout(polar=list(radialaxis=list(range=c(0,100))),
+                 paper_bgcolor="#0b1c2e", font=list(color="#eaf7ff"),
+                 title="Perfil de roles (promedio últimas 100)")
+```
+
+## Rol primario por partida
+```{r adn-timeline}
+ggplot(df, aes(idx, role_primary, color = role_primary)) +
+  geom_point(size = 1.6, alpha = .8) +
+  labs(title = "Rol primario por partida", x = "Partida", y = NULL, color = "Rol") +
+  theme_halo()
+```
+
+---
+
+# Diagnóstico
+
+## Win rate por presión de lobby
+```{r diag-pressure}
+wl %>% group_by(lobby_pressure_label) %>%
+  summarise(n=n(), wr=mean(win)*100, .groups="drop") %>% filter(n>=3) %>%
+  ggplot(aes(reorder(lobby_pressure_label, wr), wr, fill = wr)) +
+  geom_col() + coord_flip() +
+  scale_fill_gradient2(low=rd, mid=am, high=gr, midpoint=50, guide="none") +
+  labs(title="Win rate por etiqueta de presión", x=NULL, y="WR %") + theme_halo()
+```
+
+## Tilt vs ΔCSR en el tiempo
+```{r diag-tilt}
+ggplot(df, aes(idx)) +
+  geom_col(aes(y = csr_delta, fill = csr_delta>=0)) +
+  geom_line(aes(y = roll10(tilt_risk_score)/100*max(abs(df$csr_delta),na.rm=TRUE)),
+            color = am, linewidth = 1, na.rm = TRUE) +
+  scale_fill_manual(values=c("TRUE"=gr,"FALSE"=rd), guide="none") +
+  labs(title="ΔCSR (barras) y riesgo de tilt rolling (línea ámbar, reescalada)",
+       x="Partida", y="ΔCSR") + theme_halo()
+```
+
+---
+
+# Mechanics Lab — Precisión y cierre
+
+## Accuracy + tendencia
+```{r mech-acc}
+ggplot(last100, aes(idx)) +
+  geom_point(aes(y = accuracy_pct), color = cy, alpha = .45, size = 1.6) +
+  geom_line(aes(y = accuracy_rolling_10), color = cy, linewidth = 1.2, na.rm = TRUE) +
+  labs(title="Accuracy por partida (puntos) + tendencia rolling-10", x="Partida", y="Accuracy %") +
+  theme_halo()
+```
+
+## Volatilidad de puntería + zona estable
+```{r mech-vol}
+ggplot(last100, aes(idx, accuracy_volatility_10)) +
+  annotate("rect", xmin=-Inf, xmax=Inf, ymin=0, ymax=3.5, fill=gr, alpha=.10) +
+  geom_line(color = cy, linewidth = 1) +
+  labs(title="Volatilidad de puntería (dentro de la banda verde = estable)",
+       x="Partida", y="Volatilidad") + theme_halo()
+```
+
+## Cierre vs riesgo de último tiro
+```{r mech-closing}
+ggplot(last100, aes(idx)) +
+  geom_line(aes(y = closing_index), color = gr, linewidth = 1) +
+  geom_line(aes(y = last_shot_instability_score), color = rd, linewidth = 1, linetype="dashed") +
+  labs(title="Cierre (verde, sube=bien) vs riesgo último tiro (rojo, baja=bien)",
+       x="Partida", y="Score 0–100") + theme_halo()
+```
+
+## Conversión: daño por kill vs kills por 1000 daño
+```{r mech-conv}
+ggplot(last100, aes(damage_per_kill, kills_per_1000_damage, color = factor(win))) +
+  geom_point(alpha=.8, size=2) +
+  geom_smooth(method="lm", se=TRUE, color=cy) +
+  scale_color_manual(values=c("0"=rd,"1"=gr), labels=c("Loss","Win"), name="") +
+  labs(title="Daño por kill vs kills por 1000 daño", x="Daño por kill", y="Kills / 1000 daño") +
+  theme_halo()
+```
+
+## Producción: tu % de aporte del equipo (MVP)
+```{r mech-mvp}
+ggplot(last100, aes(idx, personal_score_share,
+                    fill = personal_score_share>=30)) +
+  geom_col() +
+  geom_hline(yintercept = 25, linetype="dotted", color=mut) +
+  scale_fill_manual(values=c("TRUE"=gr,"FALSE"=am), guide="none") +
+  labs(title="Tu % de los puntos del equipo (línea = aporte parejo ~25%)",
+       x="Partida", y="% aporte") + theme_halo()
+```
+
+---
+
+# Mechanics Lab — Damage Economy
+
+## Daño que sale vs diluido (rolling)
+```{r de-exit}
+ggplot(last100, aes(idx)) +
+  geom_line(aes(y = roll10(damage_exit_score)), color = gr, linewidth = 1.2, na.rm=TRUE) +
+  geom_line(aes(y = roll10(damage_dilution_score)), color = rd, linewidth = 1, na.rm=TRUE) +
+  geom_hline(yintercept = 50, linetype="dotted", color=mut) +
+  labs(title="Daño que sale (verde) vs diluido (rojo) — tendencia rolling-10",
+       x="Partida", y="Score 0–100") + theme_halo()
+```
+
+## Agresión rentable vs impuesto (rolling)
+```{r de-aggro}
+ggplot(last100, aes(idx)) +
+  geom_line(aes(y = roll10(aggression_quality_score)), color = am, linewidth = 1.2, na.rm=TRUE) +
+  geom_line(aes(y = roll10(aggression_tax_score)), color = rd, linewidth = 1, linetype="dashed", na.rm=TRUE) +
+  labs(title="Agresión rentable (ámbar) vs impuesto (rojo) — rolling-10",
+       x="Partida", y="Score 0–100") + theme_halo()
+```
+
+---
+
+# Math Lab
+
+## Regresión Daño -> Kills (+ banda) — "kills bajo lo esperado"
+```{r ml-reg}
+wlr <- wl %>% filter(!is.na(kills), !is.na(damage))   # evita desajuste por NA
+m <- lm(kills ~ damage, data = wlr); sig <- sd(resid(m))
+wlr$resid <- resid(m)
+wlr$flag <- ifelse(wlr$resid < -sig, "bajo esperado",
+                   ifelse(wlr$resid > sig, "sobre-convirtió", "en línea"))
+ggplot(wlr, aes(damage, kills)) +
+  geom_smooth(method="lm", se=TRUE, color=cy) +
+  geom_point(aes(color=flag), alpha=.85, size=2) +
+  scale_color_manual(values=c("bajo esperado"=rd,"sobre-convirtió"=gr,"en línea"=mut), name="") +
+  labs(title=sprintf("Daño -> Kills  (R²=%.2f, cada 1000 daño ≈ %.1f kills)",
+                     summary(m)$r.squared, coef(m)[2]*1000),
+       x="Daño", y="Kills") + theme_halo()
+```
+
+## Embudo de valor (Tiros -> Impactos -> K+A -> Kills)
+```{r ml-funnel}
+fun <- tibble::tibble(
+  etapa = factor(c("Tiros","Impactos","Kills+Assists","Kills"),
+                 levels=c("Kills","Kills+Assists","Impactos","Tiros")),
+  valor = c(mean(last100$shots_fired,na.rm=TRUE), mean(last100$shots_hit,na.rm=TRUE),
+            mean(last100$kills+last100$assists,na.rm=TRUE), mean(last100$kills,na.rm=TRUE)))
+ggplot(fun, aes(valor, etapa, fill=etapa)) + geom_col() +
+  geom_text(aes(label=round(valor)), hjust=-.1, color="#eaf7ff") +
+  scale_fill_manual(values=c(gr,am,"#7fd9ff",cy), guide="none") +
+  labs(title="Embudo de valor (promedio por partida)", x="Cantidad", y=NULL) +
+  xlim(0, max(fun$valor)*1.15) + theme_halo()
+```
+
+## Cuadrante: impuesto de agresión vs salida del daño
+```{r ml-quad}
+ggplot(last100, aes(aggression_tax_score, damage_exit_score, color=factor(win))) +
+  geom_vline(xintercept=50, color=mut, linetype="dotted") +
+  geom_hline(yintercept=50, color=mut, linetype="dotted") +
+  geom_point(alpha=.8, size=2) +
+  scale_color_manual(values=c("0"=rd,"1"=gr), labels=c("Loss","Win"), name="") +
+  annotate("text", x=22, y=95, label="rentable", color=gr) +
+  annotate("text", x=78, y=8, label="cara", color=rd) +
+  labs(title="Agresión vs salida del daño", x="Impuesto de agresión →", y="Daño que sale →") +
+  theme_halo()
+```
+
+## Muertes prevenibles vs salida (color = ΔCSR)
+```{r ml-prev}
+ggplot(last100, aes(damage_exit_score, preventable_death_score, color=csr_delta)) +
+  geom_point(size=2.4) +
+  scale_color_gradient2(low=rd, mid=am, high=gr, midpoint=0, name="ΔCSR") +
+  labs(title="Muerte prevenible (señal) vs daño que sale", x="Daño que sale →",
+       y="Muerte prevenible →") + theme_halo()
+```
+
+## Panel R²: ¿qué predice qué?
+```{r ml-r2}
+r2 <- function(x,y){ ok<-complete.cases(x,y); if(sum(ok)<5) return(NA); summary(lm(y[ok]~x[ok]))$r.squared }
+tibble::tibble(
+  rel = c("Daño→Kills","Daño→Muertes","Daño→ΔCSR","Salida→ΔCSR","Cierre→ΔCSR"),
+  R2 = c(r2(wl$damage,wl$kills), r2(wl$damage,wl$deaths), r2(wl$damage,wl$csr_delta),
+         r2(wl$damage_exit_score,wl$csr_delta), r2(wl$closing_index,wl$csr_delta))) %>%
+  ggplot(aes(R2, reorder(rel,R2), fill=R2)) + geom_col() +
+  geom_text(aes(label=sprintf("R²=%.2f",R2)), hjust=-.1, color="#eaf7ff") +
+  scale_fill_gradient(low=rd, high=gr, guide="none") + xlim(0,1) +
+  labs(title="El daño bruto NO predice el CSR (R² ≈ 0)", x="R²", y=NULL) + theme_halo()
+```
+
+## Drivers de muertes (correlaciones)
+```{r ml-deaths}
+dv <- c(damage_taken="Daño recibido", aggression_tax_score="Impuesto agresión",
+        damage_dilution_score="Daño diluido", damage="Daño bruto", closing_index="Cierre",
+        damage_exit_score="Salida del daño", last_shot_instability_score="Riesgo últ. tiro")
+tibble::tibble(var=names(dv), nombre=unname(dv),
+  r = sapply(names(dv), function(c) cor(wl[[c]], wl$deaths, use="complete.obs"))) %>%
+  ggplot(aes(r, reorder(nombre,abs(r)), fill=r>0)) + geom_col() +
+  scale_fill_manual(values=c("TRUE"=rd,"FALSE"=gr), guide="none") +
+  labs(title="¿Qué dispara tus muertes? (correlación)", x="r con deaths", y=NULL) + theme_halo()
+```
+
+## Mapa de calor táctico (mapa × señal)
+```{r ml-mapheat}
+last100 %>% filter(outcome %in% c("Win","Loss")) %>%
+  group_by(map_clean) %>%
+  summarise(`Muerte prev.`=mean(preventable_death_score,na.rm=TRUE),
+            `Dilución`=mean(damage_dilution_score,na.rm=TRUE),
+            `Impuesto`=mean(aggression_tax_score,na.rm=TRUE), n=n(), .groups="drop") %>%
+  filter(n>=3) %>% tidyr::pivot_longer(c(`Muerte prev.`,`Dilución`,`Impuesto`)) %>%
+  ggplot(aes(name, map_clean, fill=value)) + geom_tile(color="#0b1c2e") +
+  geom_text(aes(label=round(value)), color="#08121a", size=3) +
+  scale_fill_gradient2(low=gr, mid=am, high=rd, midpoint=50, name="") +
+  labs(title="Dónde mueres más caro / diluyes más (rojo = peor)", x=NULL, y=NULL) + theme_halo()
+```
+
+## Spartan inferido (cabeza vs cuerpo) — versión simple
+```{r ml-spartan}
+hs <- mean(last100$headshot_kill_rate, na.rm=TRUE)
+tibble::tibble(zona=factor(c("Cabeza","Cuerpo"), levels=c("Cuerpo","Cabeza")),
+               pct=c(hs, 100-hs)) %>%
+  ggplot(aes(pct, zona, fill=pct)) + geom_col(width=.6) +
+  geom_text(aes(label=paste0(round(pct),"%")), hjust=-.1, color="#eaf7ff", size=5) +
+  scale_fill_gradient(low="#7a3b1f", high=rd, guide="none") + xlim(0,110) +
+  labs(title="Intención de cierre inferida (de tus kills por headshot)",
+       subtitle="No son impactos reales: inferencia desde headshot_kill_rate",
+       x="% de kills", y=NULL) + theme_halo()
+```
+
+---
+
+# Horarios
+
+## Win rate por día de la semana
+```{r hor-dia}
+wl %>% mutate(dia = factor(as.integer(format(dt,"%u")), levels=1:7,
+        labels=c("Lun","Mar","Mié","Jue","Vie","Sáb","Dom"))) %>%
+  group_by(dia) %>% summarise(n=n(), wr=mean(win)*100, .groups="drop") %>%
+  ggplot(aes(dia, wr, fill=wr)) + geom_col() +
+  geom_text(aes(label=paste0("n=",n)), vjust=-.4, color=mut, size=3) +
+  scale_fill_gradient2(low=rd, mid=am, high=gr, midpoint=50, guide="none") +
+  labs(title="Win rate por día", x=NULL, y="WR %") + theme_halo() +
+  theme(axis.text.x = element_text(angle=30, hjust=1))
+```
+
+## Mapa de calor día × franja
+```{r hor-heat}
+wl %>% mutate(dia = factor(as.integer(format(dt,"%u")), levels=1:7,
+        labels=c("Lun","Mar","Mié","Jue","Vie","Sáb","Dom")),
+        franja = cut(as.integer(format(dt,"%H")), c(-1,6,12,18,24),
+                     labels=c("Madrugada","Mañana","Tarde","Noche"))) %>%
+  group_by(dia, franja) %>% summarise(n=n(), wr=mean(win)*100, .groups="drop") %>%
+  ggplot(aes(dia, franja, fill=wr)) + geom_tile(color="#0b1c2e") +
+  geom_text(aes(label=ifelse(n>=2, paste0(round(wr),"%"), "")), color="#08121a", size=3) +
+  scale_fill_gradient2(low=rd, mid=am, high=gr, midpoint=50, name="WR %", na.value="#16242f") +
+  labs(title="¿Cuándo rindes mejor? (día × franja)", x=NULL, y=NULL) + theme_halo() +
+  theme(axis.text.x = element_text(angle=30, hjust=1))
+```
+
+---
+
+# Avanzado
+
+## Distribución de ΔCSR
+```{r adv-hist}
+ggplot(df, aes(csr_delta)) +
+  geom_histogram(bins=30, fill=cy, color="#0b1c2e") +
+  geom_vline(xintercept=0, color=mut, linetype="dotted") +
+  geom_vline(xintercept=mean(df$csr_delta,na.rm=TRUE), color=am, linewidth=1) +
+  labs(title="Distribución de ΔCSR (línea ámbar = media)", x="ΔCSR", y="Partidas") + theme_halo()
+```
+
+## P&L acumulado de CSR
+```{r adv-pnl}
+df %>% mutate(acum = cumsum(replace_na(csr_delta,0))) %>%
+  ggplot(aes(idx, acum)) + geom_area(fill=cy, alpha=.25) + geom_line(color=cy, linewidth=1) +
+  labs(title="CSR acumulado (P&L)", x="Partida", y="ΔCSR acumulado") + theme_halo()
+```
+
+---
+
+# Cómo seguir
+
+- Para hacer **cualquier** gráfico interactivo: `plotly::ggplotly(ultimo_objeto_ggplot)`.
+- Para cambiar el look global: edita `theme_halo()` y la paleta (`cy/gr/am/rd`) una sola vez.
+- Para exportar un gráfico: `ggsave("mi_grafico.png", width=9, height=5, dpi=150)`.
+- Modelos avanzados (fuera de aquí): `randomForest`, `xgboost`, `iml`/`DALEX` (SHAP), `pROC` (ROC/umbrales).
